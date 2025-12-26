@@ -1,0 +1,4 @@
+functions-framework==3.*
+flask==3.*
+google-genai
+google-cloud-bigquery
