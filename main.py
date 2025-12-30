@@ -4,54 +4,28 @@ import logging
 import re
 import os
 import time
-import google.auth
 from flask import jsonify
 
-# --- GOOGLE CLOUD SDKS ---
+# --- IMPORTS FOR GOOGLE GENAI SDK ---
 from google import genai
 from google.genai.types import GenerateContentConfig, Content, Part
+
+# --- IMPORTS FOR BIGQUERY ---
 from google.cloud import bigquery
 
 # --- CONFIGURATION ---
-MODEL_NAME = "gemini-2.5-flash" 
+# Removed API Key: Using Application Default Credentials (ADC)
+MODEL_NAME = "gemini-2.0-flash" 
 PROJECT_ID = "data-science-66d-demos"
 DATASET_ID = "hsbc"
-LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+LOCATION = "us-central1" # Required for Vertex AI
 
 logging.basicConfig(level=logging.INFO)
 
-
-# --- AUTHENTICATION ---
-# Specify the path to your service account key file
-# SERVICE_ACCOUNT_FILE = "service-account-key.json"
-
-# if os.path.exists(SERVICE_ACCOUNT_FILE):
-#     # This tells the Google SDK to use your local JSON file
-#     os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = SERVICE_ACCOUNT_FILE
-#     logging.info(f"Using local credentials from {SERVICE_ACCOUNT_FILE}")
-
-# # Now this call will automatically pick up the file path set above
-# credentials, project = google.auth.default()
-
-# --- AUTHENTICATION ---
-# Using default credentials for Service Account compatibility
-credentials, _ = google.auth.default()
-
-# --- INITIALIZE CLIENTS ---
-genai_client = genai.Client(
-    vertexai=True,
-    project=PROJECT_ID,
-    location=LOCATION,
-    credentials=credentials
-)
-
-bq_client = bigquery.Client(
-    project=PROJECT_ID, 
-    credentials=credentials
-)
-
 # --- CACHING CONFIGURATION ---
-CACHE_FILE_PATH = os.getenv("DATASET_CONTEXT_CACHE_PATH", "/tmp/dataset_context_cache.json")
+_DEFAULT_CACHE_FILE_PATH = os.path.join(os.path.dirname(__file__), "dataset_context_cache.json")
+CACHE_FILE_PATH = os.getenv("DATASET_CONTEXT_CACHE_PATH", _DEFAULT_CACHE_FILE_PATH)
+FALLBACK_CACHE_FILE_PATH = os.getenv("DATASET_CONTEXT_FALLBACK_CACHE_PATH", "/tmp/dataset_context_cache.json")
 CACHE_TTL_SECONDS = int(os.getenv("DATASET_CONTEXT_TTL_SECONDS", "86400"))
 SAMPLE_ROWS_PER_TABLE = int(os.getenv("DATASET_CONTEXT_SAMPLE_ROWS", "5"))
 
@@ -66,13 +40,22 @@ Rules:
 3. Do not mention "database", "query", "SQL" or "schema". Just give the answer.
 """
 
-# --- HELPER FUNCTIONS ---
+# --- INITIALIZE CLIENTS USING VERTEX AI (ADC) ---
+# Setting vertexai=True enables the use of the Service Account credentials
+genai_client = genai.Client(
+    vertexai=True, 
+    project=PROJECT_ID, 
+    location=LOCATION
+)
+bq_client = bigquery.Client(project=PROJECT_ID)
+
+# --- HELPER FUNCTIONS (Logic Maintained) ---
 
 def parse_schema_fields(schema_fields, prefix=""):
     field_list = []
     for field in schema_fields:
         current_name = f"{prefix}{field.name}"
-        mode_label = " [ARRAY]" if field.mode == 'REPEATED' else ""
+        mode_label = " [ARRAY/REPEATED]" if field.mode == 'REPEATED' else ""
         if field.field_type == 'RECORD':
             field_list.append(f"{current_name} (STRUCT){mode_label}")
             field_list.extend(parse_schema_fields(field.fields, prefix=f"{current_name}."))
@@ -80,142 +63,163 @@ def parse_schema_fields(schema_fields, prefix=""):
             field_list.append(f"{current_name} ({field.field_type}){mode_label}")
     return field_list
 
-def _is_cache_fresh(cache_path: str) -> bool:
-    if not os.path.exists(cache_path): return False
-    return (time.time() - os.path.getmtime(cache_path)) <= CACHE_TTL_SECONDS
+def _is_cache_fresh(cache_path: str, ttl_seconds: int) -> bool:
+    try:
+        if not os.path.exists(cache_path): return False
+        return (time.time() - os.path.getmtime(cache_path)) <= ttl_seconds
+    except Exception: return False
 
-def get_full_dataset_context():
-    if _is_cache_fresh(CACHE_FILE_PATH):
-        try:
-            with open(CACHE_FILE_PATH, "r") as f:
-                return json.load(f).get("context_text", "")
-        except Exception: pass
+def _read_cached_context(cache_path: str) -> str:
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            return json.load(f).get("context_text", "")
+    except Exception: return ""
 
-    logging.info("Building dataset context (cache miss or stale).")
+def _write_cached_context(cache_path: str, context_text: str) -> bool:
+    try:
+        payload = {"generated_at_epoch": int(time.time()), "context_text": context_text}
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        return True
+    except Exception as e:
+        logging.warning(f"Failed to write cache: {e}")
+        return False
+
+def _get_sample_rows_for_table(table, max_rows: int) -> list:
+    try:
+        rows_iter = bq_client.list_rows(table, max_results=max_rows)
+        return [dict(row) for row in rows_iter]
+    except Exception as e:
+        logging.warning(f"Failed rows: {e}")
+        return []
+
+def _build_dataset_context_text() -> str:
     dataset_ref = f"{PROJECT_ID}.{DATASET_ID}"
     tables = list(bq_client.list_tables(dataset_ref))
     full_context_blocks = []
-    
     for table_item in tables:
-        table = bq_client.get_table(table_item.reference)
+        table = bq_client.get_table(f"{dataset_ref}.{table_item.table_id}")
         schema_str = ", ".join(parse_schema_fields(table.schema))
-        
-        # Handle Views: BigQuery cannot 'list_rows' on a View.
-        sample_rows_str = "[]"
-        if table.table_type == "TABLE":
-            try:
-                rows_iter = bq_client.list_rows(table, max_results=SAMPLE_ROWS_PER_TABLE)
-                sample_rows = [dict(row) for row in rows_iter]
-                sample_rows_str = json.dumps(sample_rows, default=str)
-            except Exception as e:
-                logging.warning(f"Could not fetch rows for {table.table_id}: {e}")
-        else:
-            logging.info(f"Skipping row sampling for {table.table_id} (Type: {table.table_type})")
+        sample_rows = _get_sample_rows_for_table(table, SAMPLE_ROWS_PER_TABLE)
+        sample_rows_str = json.dumps(sample_rows, separators=(",", ":"), default=str)
+        full_context_blocks.append(f"=== TABLE: `{table_item.table_id}` ===\nSchema: [{schema_str}]\nSampleRows: {sample_rows_str}\n")
+    return "\n\n".join(full_context_blocks)
 
-        full_context_blocks.append(f"TABLE: `{table.table_id}`\nType: {table.table_type}\nSchema: {schema_str}\nSamples: {sample_rows_str}")
-    
-    context_text = "\n\n".join(full_context_blocks)
-    
-    try:
-        with open(CACHE_FILE_PATH, "w") as f:
-            json.dump({"context_text": context_text}, f)
-    except Exception as e:
-        logging.warning(f"Cache write failed: {e}")
-        
+def get_full_dataset_context():
+    if _is_cache_fresh(CACHE_FILE_PATH, CACHE_TTL_SECONDS):
+        return _read_cached_context(CACHE_FILE_PATH)
+    logging.info("Building context (cache miss).")
+    context_text = _build_dataset_context_text()
+    if context_text: _write_cached_context(CACHE_FILE_PATH, context_text)
     return context_text
 
+def clean_sql(sql_text):
+    return sql_text.replace("```sql", "").replace("```", "").strip()
+
 def validate_and_sanitize_sql(sql_text: str) -> tuple[bool, str]:
-    sql = sql_text.replace("```sql", "").replace("```", "").strip().rstrip(";")
+    if not sql_text: return False, ""
+    sql = sql_text.strip().rstrip(";")
     upper_sql = sql.upper()
-    if not upper_sql.startswith("SELECT") or ";" in sql: return False, ""
+    if not upper_sql.startswith("SELECT"): return False, ""
     forbidden = ["INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER"]
     if any(re.search(rf"\b{kw}\b", upper_sql) for kw in forbidden): return False, ""
-    if "LIMIT" not in upper_sql: sql = f"{sql} LIMIT 100"
+    if not re.search(r"\bLIMIT\s+\d+\b", upper_sql): sql = f"{sql} LIMIT 100"
     return True, sql
 
 def fetch_customer_row(customer_id: str):
-    query = f"SELECT data FROM `{PROJECT_ID}.{DATASET_ID}.customer_summarized` WHERE customer_id = @customer_id"
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[bigquery.ScalarQueryParameter("customer_id", "STRING", customer_id)]
-    )
-    try:
-        results = list(bq_client.query(query, job_config=job_config).result())
-        if not results: return None
-        return results[0].get("data")
-    except Exception as e:
-        logging.error(f"BQ Customer Fetch Error: {e}")
-        return None
+    query = f"SELECT customer_id, data FROM `{PROJECT_ID}.{DATASET_ID}.customer_summarized` WHERE customer_id = @customer_id"
+    job_config = bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter("customer_id", "STRING", customer_id)])
+    rows = list(bq_client.query(query, job_config=job_config).result())
+    if not rows: return None
+    customer_payload = dict(rows[0]).get("data") or dict(rows[0])
+    insights_data = {k: v for k, v in customer_payload.get("dim_customer", {}).items()}
+    
+    # Flatten latest arrays
+    for key, pref in [("dim_account_snapshot_monthly", "account_"), ("fact_customer_revenue", "revenue_"), ("fact_customer_ics_score", "ics_")]:
+        arr = customer_payload.get(key, [])
+        if arr: insights_data.update({f"{pref}{k}": v for k, v in arr[-1].items()})
+    return insights_data
 
 def try_answer_from_customer_json(customer_row: dict, user_question: str):
-    prompt = f"Customer Data: {json.dumps(customer_row, default=str)}\nQuestion: {user_question}\nTask: Answer using only this JSON. If not possible, respond: CANNOT_ANSWER"
+    prompt = f"Customer Data: {json.dumps(customer_row, default=str)}\nQuestion: {user_question}\nTask: Answer from JSON or return CANNOT_ANSWER."
     resp = genai_client.models.generate_content(
         model=MODEL_NAME,
         contents=[Content(role="user", parts=[Part(text=prompt)])],
-        config=GenerateContentConfig(temperature=0.1, system_instruction=SYSTEM_INSTRUCTION_TEXT)
+        config=GenerateContentConfig(temperature=0.2, system_instruction=SYSTEM_INSTRUCTION_TEXT)
     )
-    return None if "CANNOT_ANSWER" in resp.text.upper() else resp.text.strip()
+    ans = resp.text.strip()
+    return None if "CANNOT_ANSWER" in ans.upper() else ans
 
-# --- WEBHOOK HANDLER ---
+# --- AI INSIGHTS FUNCTION (Maintained) ---
+
+def ai_insights(customer_id):
+    try:
+        if not customer_id: return []
+        customer_row = fetch_customer_row(customer_id)
+        if not customer_row: return []
+
+        prompt = f"Generate 5 business insights for: {json.dumps(customer_row, default=str)}"
+        resp = genai_client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[Content(role="user", parts=[Part(text=prompt)])],
+            config=GenerateContentConfig(
+                temperature=0.2,
+                system_instruction="You are a Business Analyst. Generate exactly 5 insights, one per line. No bullets, no bold."
+            )
+        )
+        lines = [ln.strip() for ln in (resp.text or "").splitlines() if len(ln.strip()) > 10]
+        insights = [re.sub(r'^\s*([\-\*\u2022]|\d+[\.\)])\s*', '', ln) for ln in lines][:5]
+        while len(insights) < 5: insights.append("Review customer profile for further growth and service opportunities.")
+        return insights
+    except Exception as e:
+        logging.error(f"ai_insights failed: {e}")
+        return []
+
+# --- WEBHOOK ENTRY POINT ---
+
 @functions_framework.http
 def bq_text_webhook(request):
     try:
-        # --- IDENTITY DEBUG LOGGING ---
-        # This will tell you exactly who the code is "acting as"
-        active_email = "Unknown"
-        if hasattr(credentials, 'service_account_email'):
-            active_email = credentials.service_account_email
-        elif hasattr(credentials, 'signer_email'):
-            active_email = credentials.signer_email
-            
-        logging.info(f"--- DEBUG: Request received ---")
-        logging.info(f"Active Identity: {active_email}")
-        logging.info(f"BigQuery Project: {bq_client.project}")
-        
         req = request.get_json(silent=True) or {}
         user_question = req.get("question") or req.get("knowledge_answer")
         customer_id = req.get("customer_id")
+        # ai_insights_required = req.get("ai_insights_required")
+
+        if not user_question:
+            if customer_id:
+                return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": ai_insights(customer_id)}}]}, "sessionInfo": {"parameters": {"lookup_status": "AI_INSIGHTS"}}})
+            return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": ["I didn't understand the question."]}}]}, "sessionInfo": {"parameters": {"lookup_status": "MISSING_QUESTION"}}})
+
+        if customer_id:
+            row = fetch_customer_row(customer_id)
+            if row:
+                ans = try_answer_from_customer_json(row, user_question)
+                if ans:
+                    return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": [ans]}}]}, "sessionInfo": {"parameters": {"lookup_status": "CUSTOMER_JSON_HIT", "customer_id": customer_id}}})
+
+        context = get_full_dataset_context()
+        sql_prompt = f"Schema:\n{context}\n\nQuestion: {user_question}\nTask: Write SQL. Return ONLY code."
+        sql_resp = genai_client.models.generate_content(model=MODEL_NAME, contents=[sql_prompt], config=GenerateContentConfig(temperature=0.1))
         
-        # 1. Personalised Path (Attempt first if ID exists)
-        if customer_id and user_question:
-            logging.info(f"Attempting Personalised Path for Customer: {customer_id}")
-            customer_data = fetch_customer_row(customer_id)
-            if customer_data:
-                answer = try_answer_from_customer_json(customer_data, user_question)
-                if answer:
-                    return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": [answer]}}]}})
+        valid, sql = validate_and_sanitize_sql(clean_sql(sql_resp.text))
+        if not valid or "N/A" in sql:
+            return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": ["Information not found."]}}]}, "sessionInfo": {"parameters": {"lookup_status": "SQL_NA"}}})
 
-        # 2. General SQL Path (Global/Complex Questions)
-        if user_question:
-            logging.info(f"Falling back to SQL path for question: {user_question}")
-            # This is often where the 403 occurs (listing tables)
-            context = get_full_dataset_context()
-            
-            sql_prompt = f"Context: {context}\nQuestion: {user_question}\nTask: Write GoogleSQL. Return ONLY SQL or 'N/A'."
-            sql_resp = genai_client.models.generate_content(
-                model=MODEL_NAME,
-                contents=[Content(role="user", parts=[Part(text=sql_prompt)])],
-                config=GenerateContentConfig(temperature=0.0)
-            )
-            
-            valid, sanitized = validate_and_sanitize_sql(sql_resp.text)
-            if valid and "N/A" not in sql_resp.text:
-                logging.info(f"Executing SQL: {sanitized}")
-                job_config = bigquery.QueryJobConfig(default_dataset=f"{PROJECT_ID}.{DATASET_ID}")
-                
-                # The .result() call will trigger the 'bigquery.jobs.create' permission check
-                rows = [dict(row) for row in bq_client.query(sanitized, job_config=job_config).result()]
-                
-                if rows:
-                    summary = genai_client.models.generate_content(
-                        model=MODEL_NAME,
-                        contents=[Content(role="user", parts=[Part(text=f"Question: {user_question}\nData: {rows}")])],
-                        config=GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION_TEXT)
-                    )
-                    return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": [summary.text.strip()]}}]}})
+        job_config = bigquery.QueryJobConfig(default_dataset=f"{PROJECT_ID}.{DATASET_ID}")
+        data_rows = [dict(row) for row in bq_client.query(sql, job_config=job_config).result()]
 
-        return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": ["I'm sorry, I couldn't find that information."]}}]}})
+        if not data_rows:
+            return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": ["No matching information found."]}}]}, "sessionInfo": {"parameters": {"lookup_status": "NO_DATA_FOUND"}}})
+
+        summary_resp = genai_client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[f"Question: {user_question}\nResult: {data_rows}"],
+            config=GenerateContentConfig(temperature=0.3, system_instruction=SYSTEM_INSTRUCTION_TEXT)
+        )
+
+        return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": [summary_resp.text.strip()]}}]}, "sessionInfo": {"parameters": {"lookup_status": "SUCCESS", "customer_id": customer_id, "generated_sql": sql}}})
 
     except Exception as e:
-        # This will now capture the identity in the error log for easier troubleshooting
-        logging.error(f"Global Error for identity {active_email}: {e}", exc_info=True)
-        return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": [f"Error: {str(e)}"]}}]}}), 500
+        logging.error(f"Error: {e}", exc_info=True)
+        return jsonify({"fulfillmentResponse": {"messages": [{"text": {"text": ["System error."]}}]}}), 500
